@@ -49,7 +49,7 @@ export async function sendDailyAttendanceAlert(reference = new Date()) {
     admin.from('stores').select('id, organization_id, name, location, active').eq('active', true).order('name'),
     admin.from('staff').select('id, organization_id, store_id, name, role, active').eq('active', true).is('archived_at', null).order('name'),
     admin.from('attendance').select('staff_id, clock_in').eq('work_date', reportDate).order('clock_in'),
-    admin.from('leave_requests').select('staff_id').eq('status', 'approved').lte('start_date', reportDate).gte('end_date', reportDate),
+    admin.from('leave_requests').select('staff_id').eq('status', 'approved').in('day_part', ['full', 'morning']).lte('start_date', reportDate).gte('end_date', reportDate),
   ]);
   const firstError = [organizationsResult, storesResult, staffResult, attendanceResult, leaveResult].find((result) => result.error)?.error;
   if (firstError) throw new Error(firstError.message);

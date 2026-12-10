@@ -21,7 +21,9 @@ import {
   maskIdentifier,
   normalizeStaffPrivateDetails,
 } from "@/lib/staff/details";
-import { leaveTypeLabel, type LeaveType } from "@/lib/leave/types";
+import { addDays } from "@/lib/attendance/reporting";
+import { DurationSelect } from "./leave/duration-select";
+import { durationLabel, leaveTypeLabel, type DayPart, type LeaveType } from "@/lib/leave/types";
 
 type View =
   | "overview"
@@ -73,6 +75,7 @@ type RecordItem = {
   status: "On time" | "Late" | "Complete" | "Incomplete";
   hours?: number;
   recordSource?: "employee_clocking" | "administrator_adjustment" | "system_auto_clock_out";
+  offSite?: boolean;
   adjustmentReason?: string;
 };
 type AttendanceAdjustmentInput = {
@@ -86,10 +89,11 @@ type LeaveRequest = {
   staffId: string;
   storeId: string;
   type: LeaveType;
+  dayPart: DayPart;
   startDate: string;
   endDate: string;
   reason: string;
-  status: "pending" | "approved" | "rejected";
+  status: "pending" | "approved" | "rejected" | "cancelled";
   managerNote?: string;
   createdAt: string;
 };
@@ -97,6 +101,7 @@ type LeaveUpsertInput = {
   requestId?: string;
   staffId: string;
   leaveType: LeaveType;
+  dayPart: DayPart;
   startDate: string;
   endDate: string;
   reason: string;
@@ -450,6 +455,7 @@ function attendanceRecord(row: {
   clock_out: string | null;
   status: RecordItem["status"];
   record_source?: RecordItem["recordSource"] | null;
+  off_site?: boolean;
   adjustment_reason?: string | null;
 }): RecordItem {
   return {
@@ -465,6 +471,7 @@ function attendanceRecord(row: {
         ? Math.round(((new Date(row.clock_out).getTime() - new Date(row.clock_in).getTime()) / 3600000) * 10) / 10
         : undefined,
     recordSource: row.record_source ?? "employee_clocking",
+    offSite: row.off_site,
     adjustmentReason: row.adjustment_reason ?? undefined,
   };
 }
@@ -686,6 +693,7 @@ export default function Home() {
           staffId: row.staff_id,
           storeId: row.store_id,
           type: row.leave_type,
+          dayPart: row.day_part ?? "full",
           startDate: row.start_date,
           endDate: row.end_date,
           reason: row.reason,
@@ -720,7 +728,7 @@ export default function Home() {
     async function loadAttendanceDate() {
       const { data, error } = await supabase!
         .from("attendance")
-        .select("id, staff_id, store_id, work_date, clock_in, clock_out, status, record_source, adjustment_reason")
+        .select("id, staff_id, store_id, work_date, clock_in, clock_out, status, record_source, adjustment_reason, off_site")
         .eq("organization_id", organizationId)
         .eq("work_date", recordDate)
         .order("clock_in", { ascending: true });
@@ -1537,7 +1545,7 @@ export default function Home() {
       setReportsLoading(false);
     }
   }
-  async function decideLeave(id: string, status: "approved" | "rejected") {
+  async function decideLeave(id: string, status: "approved" | "rejected" | "cancelled") {
     if (currentRole !== "admin") {
       setToast("Only authorised administrators may decide leave requests.");
       return;
@@ -1566,7 +1574,7 @@ export default function Home() {
           : payload.emailSent
             ? " Email sent, but the SMS could not be delivered."
             : " Decision saved, but neither notification could be delivered.";
-      setToast(`${payload.message}${delivery}`);
+      setToast(status === "cancelled" ? payload.message : `${payload.message}${delivery}`);
     }
     setLeaveRequests((current) =>
       current.map((request) =>
@@ -1618,6 +1626,7 @@ export default function Home() {
       staffId: input.staffId,
       storeId: person.storeId,
       type: input.leaveType,
+      dayPart: input.dayPart,
       startDate: input.startDate,
       endDate: input.endDate,
       reason: input.reason.trim(),
@@ -1655,7 +1664,7 @@ export default function Home() {
           stores.find((s) => s.id === record.storeId)?.name ?? "",
           record.inTime ?? "",
           record.outTime ?? "",
-          record.status,
+          record.offSite ? "Off-site work" : record.status,
           String(hours?.worked ?? ""),
           String(hours?.ordinary ?? ""),
           String(hours?.overtime ?? ""),
@@ -1880,6 +1889,25 @@ export default function Home() {
             hoursByRecord={hoursByRecord}
             holidays={holidays}
             canEdit={currentRole === "admin" && syncMode === "cloud"}
+            onOffsite={async (form) => {
+              if (!supabase) throw new Error("Sign in to record an off-site shift.");
+              const { data } = await supabase.auth.getSession();
+              const date = String(form.get("date"));
+              const toInstant = (day: string, field: string) => `${day}T${form.get(field)}:00+02:00`;
+              const response = await fetch("/api/offsite-attendance", {
+                method: "POST",
+                headers: { Authorization: `Bearer ${data.session?.access_token ?? ""}`, "Content-Type": "application/json" },
+                body: JSON.stringify({ staffId: form.get("employee"), workDate: date, note: form.get("note"),
+                  clockIn: toInstant(date, "start"), clockOut: toInstant(form.has("overnight") ? addDays(date, 1) : date, "finish") }),
+              });
+              const payload = await response.json();
+              if (!response.ok) throw new Error(payload.error ?? "Could not save off-site work.");
+              const saved = attendanceRecord(payload.attendance);
+              setRecords((current) => [saved, ...current.filter((item) => item.id !== saved.id)]);
+              setRecordDate(date);
+              setSelectedStore(saved.storeId);
+              setToast("Off-site work recorded.");
+            }}
             onAdjust={saveAttendanceAdjustment}
             onExport={exportCsv}
           />
@@ -2775,6 +2803,7 @@ function Attendance({
   holidays,
   canEdit,
   onAdjust,
+  onOffsite,
   onExport,
 }: {
   records: RecordItem[];
@@ -2787,12 +2816,14 @@ function Attendance({
   hoursByRecord: Map<string, HoursBreakdown>;
   holidays: PublicHoliday[];
   canEdit: boolean;
+  onOffsite: (form: FormData) => Promise<void>;
   onAdjust: (input: AttendanceAdjustmentInput) => Promise<void>;
   onExport: () => void;
 }) {
   const holiday = holidays.find((item) => item.date === recordDate);
   const [editing, setEditing] = useState<RecordItem | null>(null);
   const [saving, setSaving] = useState(false);
+  const [offsiteOpen, setOffsiteOpen] = useState(false);
   const [adjustmentError, setAdjustmentError] = useState("");
 
   async function submitAdjustment(event: FormEvent<HTMLFormElement>) {
@@ -2826,6 +2857,7 @@ function Attendance({
             Worked time excludes the configured 60-minute weekday meal break.
           </p>
         </div>
+        {canEdit && <button className="primary-button" onClick={() => { setAdjustmentError(""); setOffsiteOpen(true); }}>+ Record off-site work</button>}
         <button className="secondary-button" onClick={onExport}>
           ↓ Export CSV
         </button>
@@ -2897,7 +2929,7 @@ function Attendance({
                     </i>
                     <span>
                       <b>{person?.name}</b>
-                      <small>{record.status}</small>
+                      <small>{record.offSite ? "Off-site work" : record.status}</small>
                     </span>
                   </span>
                   <span data-label="Store">{store?.name}</span>
@@ -2937,6 +2969,31 @@ function Attendance({
           )}
         </div>
       </section>
+      {offsiteOpen && <Modal title="Record off-site work" description="Enter the actual shift times in South African time." onClose={() => !saving && setOffsiteOpen(false)}>
+        <form className="modal-form" onSubmit={async (event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          setSaving(true);
+          setAdjustmentError("");
+          try { await onOffsite(form); setOffsiteOpen(false); }
+          catch (error) { setAdjustmentError(error instanceof Error ? error.message : "Could not save the shift."); }
+          finally { setSaving(false); }
+        }}>
+          <label>Employee<select name="employee" defaultValue="" required>
+            <option value="" disabled>Select an employee</option>
+            {people.filter((person) => selectedStore === "all" || selectedStore === person.storeId).map((person) =>
+              <option key={person.id} value={person.id}>{person.name} · {stores.find((store) => store.id === person.storeId)?.name}</option>)}
+          </select></label>
+          <label>Date worked<input name="date" type="date" defaultValue={recordDate} max={today} required /></label>
+          <label>Start time<input name="start" type="time" required /></label>
+          <label>Finish time<input name="finish" type="time" required /></label>
+          <label className="report-check"><input name="overnight" type="checkbox" /> Finished the following day</label>
+          <label>Work location or note<textarea name="note" minLength={3} maxLength={500} required /></label>
+          {adjustmentError && <p role="alert" className="auth-message">{adjustmentError}</p>}
+          <div className="modal-actions"><button className="secondary-button" type="button" disabled={saving} onClick={() => setOffsiteOpen(false)}>Cancel</button>
+          <button className="primary-button" disabled={saving}>{saving ? "Saving…" : "Save off-site work"}</button></div>
+        </form>
+      </Modal>}
       {editing && (
         <Modal
           title="Correct attendance"
@@ -2985,11 +3042,16 @@ function LeaveAndHours({
   holidays: PublicHoliday[];
   hoursByRecord: Map<string, HoursBreakdown>;
   canDecide: boolean;
-  onDecision: (id: string, status: "approved" | "rejected") => void;
+  onDecision: (id: string, status: "approved" | "rejected" | "cancelled") => void;
   onSave: (input: LeaveUpsertInput) => Promise<boolean>;
 }) {
   const [editing, setEditing] = useState<LeaveRequest | "new" | null>(null);
   const [saving, setSaving] = useState(false);
+  const [dayPart, setDayPart] = useState<DayPart>("full");
+  function openLeave(entry: LeaveRequest | "new") {
+    setDayPart(entry === "new" ? "full" : entry.dayPart);
+    setEditing(entry);
+  }
   const pending = requests.filter((request) => request.status === "pending");
   const overtime = Array.from(hoursByRecord.values()).reduce(
     (sum, item) => sum + item.overtime,
@@ -3044,7 +3106,7 @@ function LeaveAndHours({
               <p>{pending.length} awaiting a decision{!canDecide ? " · administrator approval required" : ""}</p>
             </div>
             {canDecide && (
-              <button className="primary-button" onClick={() => setEditing("new")}>
+              <button className="primary-button" onClick={() => openLeave("new")}>
                 + Record leave
               </button>
             )}
@@ -3073,6 +3135,7 @@ function LeaveAndHours({
                         {request.startDate === request.endDate
                           ? request.startDate
                           : `${request.startDate} → ${request.endDate}`}
+                        {request.dayPart !== "full" && ` · ${durationLabel(request.dayPart)}`}
                         {request.reason ? ` · ${request.reason}` : ""}
                       </p>
                     </div>
@@ -3081,7 +3144,7 @@ function LeaveAndHours({
                     </span>
                     {request.status === "pending" && canDecide && (
                       <div className="leave-actions">
-                        <button onClick={() => setEditing(request)}>Edit</button>
+                        <button onClick={() => openLeave(request)}>Edit</button>
                         <button
                           onClick={() => onDecision(request.id, "rejected")}
                         >
@@ -3094,10 +3157,16 @@ function LeaveAndHours({
                         </button>
                       </div>
                     )}
-                    {canDecide && request.status !== "pending" && (
+                    {canDecide && request.status !== "pending" && request.status !== "cancelled" && (
                       <div className="leave-actions">
-                        <button onClick={() => setEditing(request)}>Edit</button>
+                        <button onClick={() => openLeave(request)}>Edit</button>
                       </div>
+                    )}
+                    {canDecide && (request.status === "approved" || request.status === "pending") && (
+                      <button className="text-button" onClick={() => {
+                        if (window.confirm(`Cancel the leave booking for ${person?.name ?? "this employee"} (${request.startDate} to ${request.endDate})?`))
+                          onDecision(request.id, "cancelled");
+                      }}>Cancel booking</button>
                     )}
                   </article>
                 );
@@ -3155,7 +3224,8 @@ function LeaveAndHours({
                 staffId: String(form.get("staffId") ?? ""),
                 leaveType: String(form.get("leaveType") ?? "annual") as LeaveType,
                 startDate: String(form.get("startDate") ?? ""),
-                endDate: String(form.get("endDate") ?? ""),
+                dayPart,
+                endDate: String(form.get(dayPart === "full" ? "endDate" : "startDate") ?? ""),
                 reason: String(form.get("reason") ?? ""),
               });
               setSaving(false);
@@ -3183,14 +3253,15 @@ function LeaveAndHours({
                 <option value="family_responsibility">Family responsibility leave</option>
               </select>
             </label>
+            <DurationSelect value={dayPart} onChange={setDayPart} />
             <label>
               From date
               <input name="startDate" type="date" defaultValue={editing === "new" ? today : editing.startDate} required />
             </label>
-            <label>
+            {dayPart === "full" && <label>
               To date
               <input name="endDate" type="date" defaultValue={editing === "new" ? today : editing.endDate} required />
-            </label>
+            </label>}
             <label className="leave-editor-notes">
               Reason or notes
               <textarea name="reason" maxLength={500} rows={4} defaultValue={editing === "new" ? "" : editing.reason} placeholder="Optional supporting details" />

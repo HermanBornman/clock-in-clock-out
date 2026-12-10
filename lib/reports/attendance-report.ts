@@ -50,6 +50,7 @@ type AttendanceSourceRow = {
   clock_out: string | null;
   record_source: string;
   adjustment_reason: string | null;
+  off_site: boolean;
 };
 
 function localDate(value: string) {
@@ -77,10 +78,10 @@ export async function buildAttendanceReport(auth: ReportAuthorization, request: 
     admin.from('organizations').select('name').eq('id', auth.organizationId).single(),
     admin.from('stores').select('id, name').eq('organization_id', auth.organizationId).in('id', selectedBranches).order('name'),
     admin.from('staff').select('id, store_id, name, active, overtime_eligible, created_at, archived_at').eq('organization_id', auth.organizationId).in('store_id', selectedBranches).order('name'),
-    fetchAllPages<AttendanceSourceRow>((from, to) => admin.from('attendance').select('id, staff_id, store_id, work_date, clock_in, clock_out, record_source, adjustment_reason').eq('organization_id', auth.organizationId).in('store_id', selectedBranches).gte('work_date', lookback).lte('work_date', period.end).order('work_date').order('clock_in').order('id').range(from, to)),
+    fetchAllPages<AttendanceSourceRow>((from, to) => admin.from('attendance').select('id, staff_id, store_id, work_date, clock_in, clock_out, record_source, adjustment_reason, off_site').eq('organization_id', auth.organizationId).in('store_id', selectedBranches).gte('work_date', lookback).lte('work_date', period.end).order('work_date').order('clock_in').order('id').range(from, to)),
     admin.from('work_schedule').select('day_of_week, opens_at, closes_at, unpaid_break_minutes').eq('organization_id', auth.organizationId),
     admin.from('public_holidays').select('holiday_date, name').gte('holiday_date', lookback).lte('holiday_date', period.end),
-    admin.from('leave_requests').select('id, staff_id, store_id, start_date, end_date, leave_type, reason, status').eq('organization_id', auth.organizationId).in('store_id', selectedBranches).lte('start_date', period.end).gte('end_date', lookback),
+    admin.from('leave_requests').select('id, staff_id, store_id, start_date, end_date, leave_type, day_part, reason, status').eq('organization_id', auth.organizationId).in('store_id', selectedBranches).lte('start_date', period.end).gte('end_date', lookback),
   ]);
   const firstError = [organizationResult, storesResult, staffResult, attendanceResult, scheduleResult, holidayResult, leaveResult].find((result) => result.error)?.error;
   if (firstError) throw new Error(firstError.message);
@@ -93,10 +94,10 @@ export async function buildAttendanceReport(auth: ReportAuthorization, request: 
   const employeeIds = new Set(employees.map((employee) => employee.id));
   if (request.employeeId && !employeeIds.has(request.employeeId)) throw new Error('The selected employee is not available within your authorised branches.');
   const records: ReportingRecord[] = rawAttendance.filter((row) => employeeIds.has(String(row.staff_id))).map((row) => ({
-    id: String(row.id), staffId: String(row.staff_id), branchId: String(row.store_id), date: String(row.work_date), clockInMinute: localMinute(row.clock_in as string | null, String(row.work_date)), clockOutMinute: localMinute(row.clock_out as string | null, String(row.work_date)), source: row.record_source === 'administrator_adjustment' ? 'administrator_adjustment' : row.record_source === 'system_auto_clock_out' ? 'system_auto_clock_out' : 'employee_clocking', adjustmentReason: row.adjustment_reason ? String(row.adjustment_reason) : null,
+    id: String(row.id), staffId: String(row.staff_id), branchId: String(row.store_id), date: String(row.work_date), clockInMinute: localMinute(row.clock_in as string | null, String(row.work_date)), clockOutMinute: localMinute(row.clock_out as string | null, String(row.work_date)), source: row.record_source === 'administrator_adjustment' ? 'administrator_adjustment' : row.record_source === 'system_auto_clock_out' ? 'system_auto_clock_out' : 'employee_clocking', offSite: row.off_site, adjustmentReason: row.adjustment_reason ? String(row.adjustment_reason) : null,
   }));
   const schedules: ReportingSchedule[] = (scheduleResult.data ?? []).map((row) => ({ dayOfWeek: Number(row.day_of_week), opensAtMinute: timeToMinute(row.opens_at as string | null), closesAtMinute: timeToMinute(row.closes_at as string | null), unpaidBreakMinutes: Number(row.unpaid_break_minutes) }));
-  const leave: ReportingLeave[] = rawLeave.map((row) => ({ id: String(row.id), staffId: String(row.staff_id), branchId: String(row.store_id), branchName: stores.get(String(row.store_id)) ?? 'Unknown branch', startDate: String(row.start_date), endDate: String(row.end_date), type: row.leave_type as LeaveType, reason: String(row.reason ?? ''), status: String(row.status) }));
+  const leave: ReportingLeave[] = rawLeave.map((row) => ({ id: String(row.id), staffId: String(row.staff_id), branchId: String(row.store_id), branchName: stores.get(String(row.store_id)) ?? 'Unknown branch', startDate: String(row.start_date), endDate: String(row.end_date), type: row.leave_type as LeaveType, dayPart: row.day_part, reason: String(row.reason ?? ''), status: String(row.status) }));
   const filters: ReportFilters = { branchIds: selectedBranches, employeeId: request.employeeId, search: request.search, statuses: request.statuses, hasNormalHours: request.hasNormalHours, hasOvertime: request.hasOvertime, missingClockIn: request.missingClockIn, missingClockOut: request.missingClockOut, late: request.late, early: request.early, absent: request.absent, incomplete: request.incomplete };
   const report = calculateAttendanceReport({ employees, records, schedules, publicHolidayDates: (holidayResult.data ?? []).map((row) => String(row.holiday_date)), leave, reportStart: period.start, reportEnd: period.end, today: period.today, filters });
   const absenceAndLeave = buildAbsenceAndLeaveRows({ dailyRows: report.daily, leave, employees, reportStart: period.start, reportEnd: period.end });

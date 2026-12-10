@@ -1,5 +1,5 @@
 import { addDays, type DailyAttendanceRow, type ReportingEmployee, type ReportingLeave } from '../attendance/reporting.ts';
-import { leaveTypeLabel } from '../leave/types.ts';
+import { durationLabel, leaveTypeLabel } from '../leave/types.ts';
 
 export type AbsenceAndLeaveRow = {
   id: string;
@@ -42,13 +42,13 @@ export function buildAbsenceAndLeaveRows(input: {
       const toDate = leave.endDate > input.reportEnd ? input.reportEnd : leave.endDate;
       return {
         id: `leave-${leave.id}`,
-        days: leaveDays(fromDate, toDate),
+        days: leave.dayPart && leave.dayPart !== 'full' ? Math.min(0.5, leaveDays(fromDate, toDate)) : leaveDays(fromDate, toDate),
         employeeName: employeeNames.get(leave.staffId)!,
         reason: leaveTypeLabel(leave.type),
         branchName: leave.branchName,
         fromDate,
         toDate,
-        notes: leave.reason,
+        notes: [leave.dayPart && leave.dayPart !== 'full' ? durationLabel(leave.dayPart) : '', leave.reason].filter(Boolean).join(' · '),
         unapprovedAbsence: false,
       };
     });
@@ -57,17 +57,18 @@ export function buildAbsenceAndLeaveRows(input: {
     .filter((row) => row.status === 'Absent')
     .sort((a, b) => a.employeeId.localeCompare(b.employeeId) || a.branchId.localeCompare(b.branchId) || a.date.localeCompare(b.date));
   for (const absence of absenceDays) {
+    const halfDay = absence.absenceDays === 0.5;
     const previous = rows.at(-1);
-    if (previous?.unapprovedAbsence && previous.employeeName === absence.employeeName && previous.branchName === absence.branchName && addDays(previous.toDate, 1) === absence.date) {
+    if (!halfDay && previous?.unapprovedAbsence && previous.reason === 'Absent (no approved leave)' && previous.employeeName === absence.employeeName && previous.branchName === absence.branchName && addDays(previous.toDate, 1) === absence.date) {
       previous.toDate = absence.date;
       previous.days = calendarDays(previous.fromDate, previous.toDate);
       continue;
     }
     rows.push({
       id: `absence-${absence.employeeId}-${absence.date}`,
-      days: 1,
+      days: halfDay ? 0.5 : 1,
       employeeName: absence.employeeName,
-      reason: 'Absent (no approved leave)',
+      reason: halfDay ? 'Absent for the remaining half day' : 'Absent (no approved leave)',
       branchName: absence.branchName,
       fromDate: absence.date,
       toDate: absence.date,

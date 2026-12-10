@@ -1,4 +1,4 @@
-import type { LeaveType } from '@/lib/leave/types';
+import { durationLabel, leaveTypeLabel, type DayPart, type LeaveType } from '../leave/types.ts';
 import { applyMinimumOvertime } from './overtime-policy.ts';
 
 export type ReportingSchedule = {
@@ -28,6 +28,7 @@ export type ReportingRecord = {
   clockInMinute: number | null;
   clockOutMinute: number | null;
   source?: 'employee_clocking' | 'administrator_adjustment' | 'system_auto_clock_out';
+  offSite?: boolean;
   adjustmentReason?: string | null;
 };
 
@@ -38,6 +39,7 @@ export type ReportingLeave = {
   branchName: string;
   startDate: string;
   endDate: string;
+  dayPart?: DayPart;
   type: LeaveType;
   reason: string;
   status: string;
@@ -54,6 +56,7 @@ export type AttendanceStatus =
   | 'Missing clock-out'
   | 'Incomplete'
   | 'Absent'
+  | 'Half-day leave'
   | 'Annual leave'
   | 'Sick leave'
   | 'Family responsibility leave'
@@ -73,6 +76,7 @@ export type DailyAttendanceRow = {
   date: string;
   dayOfWeek: string;
   scheduledStartMinute: number | null;
+  absenceDays?: number;
   actualClockInMinute: number | null;
   scheduledFinishMinute: number | null;
   actualClockOutMinute: number | null;
@@ -307,6 +311,10 @@ function statusFor(row: Pick<DailyAttendanceRow, 'flags'>, leave: ReportingLeave
   if (row.flags.late && row.flags.early) return 'Late and early departure';
   if (row.flags.late) return 'Late';
   if (row.flags.early) return 'Early departure';
+  if (leave?.dayPart && leave.dayPart !== 'full') {
+    if (row.flags.absent) return date === today ? 'Not clocked in' : 'Absent';
+    return 'Half-day leave';
+  }
   if (leave?.type === 'annual') return 'Annual leave';
   if (leave?.type === 'sick') return 'Sick leave';
   if (leave?.type === 'family_responsibility') return 'Family responsibility leave';
@@ -374,12 +382,13 @@ export function calculateAttendanceReport(input: {
       const leave = input.leave.find((item) => item.staffId === employee.id && item.status === 'approved' && item.startDate <= date && item.endDate >= date);
       const firstIn = records.map((record) => record.clockInMinute).filter((value): value is number => value !== null).sort((a, b) => a - b)[0] ?? null;
       const lastOut = records.map((record) => record.clockOutMinute).filter((value): value is number => value !== null).sort((a, b) => b - a)[0] ?? null;
-      const lateMinutes = scheduled && firstIn !== null ? Math.max(0, firstIn - open) : 0;
-      const earlyDepartureMinutes = scheduled && lastOut !== null ? Math.max(0, close - lastOut) : 0;
+      const lateMinutes = scheduled && leave?.dayPart !== 'morning' && firstIn !== null ? Math.max(0, firstIn - open) : 0;
+      const earlyDepartureMinutes = scheduled && leave?.dayPart !== 'afternoon' && lastOut !== null ? Math.max(0, close - lastOut) : 0;
       const adjusted = records.some((record) => record.source === 'administrator_adjustment');
       const automaticallyClosed = records.some((record) => record.source === 'system_auto_clock_out');
       const hasAnyRecord = records.length > 0;
-      const absent = scheduled && !hasAnyRecord && !leave;
+      const halfDay = !!leave?.dayPart && leave.dayPart !== 'full';
+      const absent = scheduled && !hasAnyRecord && (!leave || halfDay);
       const normalMinutes = !doubleTime && regularDay ? payableCore : 0;
       const overtimeCandidateMinutes = employee.overtimeEligible !== false && !doubleTime ? (regularDay ? payableExtra : payableCore + payableExtra) : 0;
       const overtimeDoubleMinutes = employee.overtimeEligible !== false && doubleTime ? payableCore + payableExtra : 0;
@@ -389,7 +398,9 @@ export function calculateAttendanceReport(input: {
         : overtimeCandidateMinutes > 0
           ? (dayOfWeek === 7 ? 'Sunday work' : dayOfWeek === 6 && !ordinarySaturday ? 'Additional Saturday after the first two worked Saturdays' : dayOfWeek === 6 ? 'Saturday time beyond scheduled hours' : 'Weekday time after the 17:30 overtime threshold')
           : null;
-      const notes = [...new Set(records.map((record) => record.adjustmentReason).filter((value): value is string => Boolean(value)))].join('; ');
+      const annotations = records.map((record) => record.offSite ? `Off-site work · ${record.adjustmentReason ?? ''}` : record.adjustmentReason);
+      if (leave && halfDay) annotations.push(`${leaveTypeLabel(leave.type)} · ${durationLabel(leave.dayPart)}`);
+      const notes = [...new Set(annotations.filter((value): value is string => Boolean(value)))].join('; ');
       const row: DayAllocation = {
         id: `${employee.id}|${date}`,
         attendanceRecordId: records.length === 1 ? records[0].id : null,
@@ -403,6 +414,7 @@ export function calculateAttendanceReport(input: {
         dayOfWeek: DAY_NAMES[dayOfWeek - 1],
         scheduledStartMinute: hasSchedule ? open : null,
         actualClockInMinute: firstIn,
+        absenceDays: absent ? (halfDay ? 0.5 : 1) : 0,
         scheduledFinishMinute: hasSchedule ? close : null,
         actualClockOutMinute: lastOut,
         recordedBreakMinutes: recordedBreak,
@@ -478,7 +490,7 @@ export function calculateAttendanceReport(input: {
       totalOvertimeMinutes: rows.reduce((sum, row) => sum + row.totalOvertimeMinutes, 0),
       totalWorkedMinutes: rows.reduce((sum, row) => sum + row.totalWorkedMinutes, 0),
       lateArrivalCount: rows.filter((row) => row.flags.late).length,
-      absenceCount: rows.filter((row) => row.status === 'Absent').length,
+      absenceCount: rows.reduce((sum, row) => sum + (row.status === 'Absent' ? row.absenceDays ?? 1 : 0), 0),
       incompleteRecordCount: rows.filter((row) => row.flags.incomplete).length,
     };
   }).sort((a, b) => `${a.branchName}|${a.employeeName}`.localeCompare(`${b.branchName}|${b.employeeName}`));
@@ -520,7 +532,7 @@ export function calculateAttendanceReport(input: {
     trend.normalMinutes += row.normalMinutes;
     trend.overtimeMinutes += row.totalOvertimeMinutes;
     trend.lateArrivals += Number(row.flags.late);
-    trend.absences += Number(row.status === 'Absent');
+    trend.absences += row.status === 'Absent' ? row.absenceDays ?? 1 : 0;
     trend.incompleteRecords += Number(row.flags.incomplete);
     trendMap.set(key, trend);
   }

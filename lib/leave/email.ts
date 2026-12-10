@@ -9,7 +9,7 @@ type Decision = 'approved' | 'rejected';
 export async function sendLeaveDecisionEmail(admin: SupabaseClient, requestId: string, decision: Decision) {
   const type = decision === 'approved' ? 'approved_staff' : 'rejected_staff';
   const { data: leave, error: leaveError } = await admin.from('leave_requests')
-    .select('id, organization_id, staff_id, store_id, leave_type, start_date, end_date')
+    .select('id, organization_id, staff_id, store_id, leave_type, day_part, start_date, end_date')
     .eq('id', requestId).maybeSingle();
   if (leaveError || !leave) throw new Error(leaveError?.message ?? 'Leave request not found.');
 
@@ -44,7 +44,7 @@ export async function sendLeaveDecisionEmail(admin: SupabaseClient, requestId: s
     throw new Error(message);
   }
 
-  const content = buildStaffDecisionEmail(String(staff?.name ?? 'Staff member'), leave.leave_type, leave.start_date, leave.end_date, decision);
+  const content = buildStaffDecisionEmail(String(staff?.name ?? 'Staff member'), leave.leave_type, leave.start_date, leave.end_date, decision, leave.day_part);
   try {
     const delivery = await sendEmail({ ...content, to: recipient, idempotencyKey: `leave-${type}-${requestId}` });
     const completedAt = new Date().toISOString();

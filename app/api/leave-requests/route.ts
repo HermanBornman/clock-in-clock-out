@@ -1,3 +1,4 @@
+import { DAY_PARTS, type DayPart } from '@/lib/leave/types';
 import { z } from 'zod';
 import { sendLeaveDecisionEmail } from '@/lib/leave/email';
 import { sendLeaveSmsNotification } from '@/lib/leave/sms';
@@ -10,17 +11,19 @@ const submissionSchema = z.object({
   staffId: z.string().uuid(),
   pin: z.string().regex(/^\d{4}$/),
   leaveType: z.enum(['annual', 'sick', 'family_responsibility']),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  dayPart: z.enum(DAY_PARTS).default('full'),
+  startDate: z.iso.date(),
+  endDate: z.iso.date(),
   reason: z.string().max(500).default(''),
 });
-const decisionSchema = z.object({ requestId: z.string().uuid(), status: z.enum(['approved', 'rejected']) });
+const decisionSchema = z.object({ requestId: z.string().uuid(), status: z.enum(['approved', 'rejected', 'cancelled']) });
 const administratorLeaveSchema = z.object({
   requestId: z.string().uuid().optional(),
   staffId: z.string().uuid(),
   leaveType: z.enum(['annual', 'sick', 'family_responsibility']),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  dayPart: z.enum(DAY_PARTS).default('full'),
+  startDate: z.iso.date(),
+  endDate: z.iso.date(),
   reason: z.string().max(500).default(''),
 });
 
@@ -29,10 +32,11 @@ type LeaveRow = {
   staff_id: string;
   store_id: string;
   leave_type: 'annual' | 'sick' | 'family_responsibility';
+  day_part: DayPart;
   start_date: string;
   end_date: string;
   reason: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
   manager_note: string | null;
   created_at: string;
 };
@@ -43,6 +47,7 @@ function toLeaveRequest(row: LeaveRow) {
     staffId: row.staff_id,
     storeId: row.store_id,
     type: row.leave_type,
+    dayPart: row.day_part,
     startDate: row.start_date,
     endDate: row.end_date,
     reason: row.reason,
@@ -65,9 +70,11 @@ export async function POST(request: Request) {
   const parsed = submissionSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return Response.json({ error: 'Enter valid leave request details.' }, { status: 400 });
   const input = parsed.data;
-  const { data, error } = await admin.rpc('staff_submit_leave', {
+  if (input.dayPart !== 'full' && input.startDate !== input.endDate) return Response.json({ error: 'Choose one date for a half day.' }, { status: 400 });
+  const { data, error } = await admin.rpc('staff_submit_leave_with_duration', {
     p_staff_id: input.staffId,
     p_pin: input.pin,
+    p_day_part: input.dayPart,
     p_leave_type: input.leaveType,
     p_start_date: input.startDate,
     p_end_date: input.endDate,
@@ -89,13 +96,17 @@ export async function PATCH(request: Request) {
   const parsed = decisionSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return Response.json({ error: 'Enter a valid leave decision.' }, { status: 400 });
   const { admin, organizationId, userId, allowedBranchIds } = auth.authorization;
-  const { data: pending, error: readError } = await admin.from('leave_requests').select('id, store_id').eq('id', parsed.data.requestId).eq('organization_id', organizationId).eq('status', 'pending').maybeSingle();
+  const cancelling = parsed.data.status === 'cancelled';
+  const eligible = cancelling ? ['approved', 'pending'] : ['pending'];
+  const { data: pending, error: readError } = await admin.from('leave_requests').select('id, store_id').eq('id', parsed.data.requestId).eq('organization_id', organizationId).in('status', eligible).maybeSingle();
   if (readError) return Response.json({ error: readError.message }, { status: 500 });
   if (!pending) return Response.json({ error: 'This leave request has already been decided or no longer exists.' }, { status: 409 });
   if (!allowedBranchIds.includes(String(pending.store_id))) return Response.json({ error: 'You do not have access to this branch.' }, { status: 403 });
-  const { data: decided, error: updateError } = await admin.from('leave_requests').update({ status: parsed.data.status, decided_by: userId, decided_at: new Date().toISOString() }).eq('id', parsed.data.requestId).eq('organization_id', organizationId).eq('status', 'pending').select('id').maybeSingle();
+  const audit = cancelling ? { cancelled_by: userId, cancelled_at: new Date().toISOString() } : { decided_by: userId, decided_at: new Date().toISOString() };
+  const { data: decided, error: updateError } = await admin.from('leave_requests').update({ status: parsed.data.status, ...audit }).eq('id', parsed.data.requestId).eq('organization_id', organizationId).in('status', eligible).select('id').maybeSingle();
   if (updateError) return Response.json({ error: updateError.message }, { status: 500 });
   if (!decided) return Response.json({ error: 'This leave request was decided by someone else.' }, { status: 409 });
+  if (parsed.data.status === 'cancelled') return Response.json({ message: 'Leave booking cancelled.' });
   const [smsResult, emailResult] = await Promise.allSettled([
     sendLeaveSmsNotification(admin, parsed.data.requestId, parsed.data.status === 'approved' ? 'approved_staff' : 'rejected_staff'),
     sendLeaveDecisionEmail(admin, parsed.data.requestId, parsed.data.status),
@@ -116,6 +127,7 @@ export async function PUT(request: Request) {
   if (!parsed.success) return Response.json({ error: 'Enter valid leave details.' }, { status: 400 });
 
   const input = parsed.data;
+  if (input.dayPart !== 'full' && input.startDate !== input.endDate) return Response.json({ error: 'Choose one date for a half day.' }, { status: 400 });
   const dayCount = inclusiveDayCount(input.startDate, input.endDate);
   if (!dayCount) return Response.json({ error: 'The leave end date must be on or after the start date.' }, { status: 400 });
   if (dayCount > 90) return Response.json({ error: 'A leave entry cannot cover more than 90 days.' }, { status: 400 });
@@ -169,6 +181,7 @@ export async function PUT(request: Request) {
     staff_id: input.staffId,
     store_id: storeId,
     leave_type: input.leaveType,
+    day_part: input.dayPart,
     start_date: input.startDate,
     end_date: input.endDate,
     reason: input.reason.trim(),
@@ -177,9 +190,9 @@ export async function PUT(request: Request) {
     decided_by: userId,
     decided_at: new Date().toISOString(),
   };
-  const columns = 'id, staff_id, store_id, leave_type, start_date, end_date, reason, status, manager_note, created_at';
+  const columns = 'id, staff_id, store_id, leave_type, day_part, start_date, end_date, reason, status, manager_note, created_at';
   const result = input.requestId
-    ? await admin.from('leave_requests').update(values).eq('id', input.requestId).eq('organization_id', organizationId).select(columns).maybeSingle()
+    ? await admin.from('leave_requests').update(values).neq('status', 'cancelled').eq('id', input.requestId).eq('organization_id', organizationId).select(columns).maybeSingle()
     : await admin.from('leave_requests').insert({ ...values, organization_id: organizationId }).select(columns).single();
   if (result.error) return Response.json({ error: result.error.message }, { status: 500 });
   if (!result.data) return Response.json({ error: 'Leave entry could not be saved.' }, { status: 409 });

@@ -1,15 +1,15 @@
 import 'server-only';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { calculateAttendanceHours, timeToMinute, type WorkScheduleInput } from '@/lib/attendance/calculation';
-import { leaveTypeLabel, type LeaveType } from '@/lib/leave/types';
+import { durationLabel, leaveTypeLabel, type DayPart, type LeaveType } from '@/lib/leave/types';
 
 type Store = { id: string; name: string; location: string; code: string };
 type Staff = { id: string; store_id: string; name: string; role: string; active: boolean; overtime_eligible: boolean };
-type Attendance = { id: string; staff_id: string; store_id: string; work_date: string; clock_in: string; clock_out: string | null };
-type Leave = { staff_id: string; store_id: string; leave_type: LeaveType; start_date: string; end_date: string; status: string };
+type Attendance = { id: string; staff_id: string; store_id: string; work_date: string; off_site: boolean; clock_in: string; clock_out: string | null };
+type Leave = { staff_id: string; store_id: string; leave_type: LeaveType; day_part: DayPart; start_date: string; end_date: string; status: string };
 type Schedule = { day_of_week: number; opens_at: string | null; closes_at: string | null; unpaid_break_minutes: number };
 type Holiday = { holiday_date: string; name: string };
-type Detail = { storeId: string; store: string; employee: string; role: string; date: string; clockIn: string; clockOut: string; worked: number; ordinary: number; overtime: number; publicHoliday: number; lateMinutes: number; result: string };
+type Detail = { storeId: string; store: string; employee: string; role: string; date: string; clockIn: string; clockOut: string; worked: number; ordinary: number; overtime: number; publicHoliday: number; lateMinutes: number; leaveType?: LeaveType; leaveUnits?: number; absentUnits?: number; result: string };
 
 const TIMEZONE = 'Africa/Johannesburg';
 
@@ -32,8 +32,8 @@ export function previousWeek(reference = new Date()) {
   return { weekStart: addDays(thisMonday, -7), weekEnd: addDays(thisMonday, -1) };
 }
 
-function leaveTypeFor(staffId: string, date: string, leaves: Leave[]) {
-  return leaves.find((leave) => leave.staff_id === staffId && leave.status === 'approved' && leave.start_date <= date && leave.end_date >= date)?.leave_type;
+function leaveFor(staffId: string, date: string, leaves: Leave[]) {
+  return leaves.find((leave) => leave.staff_id === staffId && leave.status === 'approved' && leave.start_date <= date && leave.end_date >= date);
 }
 
 export async function buildWeeklyReport(organizationId: string, weekStart: string, weekEnd: string) {
@@ -44,8 +44,8 @@ export async function buildWeeklyReport(organizationId: string, weekStart: strin
     admin.from('organizations').select('name').eq('id', organizationId).single(),
     admin.from('stores').select('id, name, location, code').eq('organization_id', organizationId).order('name'),
     admin.from('staff').select('id, store_id, name, role, active, overtime_eligible').eq('organization_id', organizationId).order('name'),
-    admin.from('attendance').select('id, staff_id, store_id, work_date, clock_in, clock_out').eq('organization_id', organizationId).gte('work_date', classificationStart).lte('work_date', weekEnd).order('work_date').order('clock_in'),
-    admin.from('leave_requests').select('staff_id, store_id, leave_type, start_date, end_date, status').eq('organization_id', organizationId).lte('start_date', weekEnd).gte('end_date', weekStart),
+    admin.from('attendance').select('id, staff_id, store_id, work_date, clock_in, clock_out, off_site').eq('organization_id', organizationId).gte('work_date', classificationStart).lte('work_date', weekEnd).order('work_date').order('clock_in'),
+    admin.from('leave_requests').select('staff_id, store_id, leave_type, day_part, start_date, end_date, status').eq('organization_id', organizationId).lte('start_date', weekEnd).gte('end_date', weekStart),
     admin.from('work_schedule').select('day_of_week, opens_at, closes_at, unpaid_break_minutes').eq('organization_id', organizationId),
     admin.from('public_holidays').select('holiday_date, name').gte('holiday_date', weekStart).lte('holiday_date', weekEnd),
   ]);
@@ -73,8 +73,9 @@ export async function buildWeeklyReport(organizationId: string, weekStart: strin
     const holiday = holidayDates.has(record.work_date);
     const local = localTimeParts(record.clock_in);
     const [openHour, openMinute] = (schedule?.opens_at ?? '00:00').split(':').map(Number);
-    const lateMinutes = schedule?.opens_at ? Math.max(0, local.hour * 60 + local.minute - (openHour * 60 + openMinute)) : 0;
-    details.push({ storeId: record.store_id, store: store?.name ?? 'Unknown store', employee: employee?.name ?? 'Unknown staff', role: employee?.role ?? '', date: record.work_date, clockIn: displayTime(record.clock_in), clockOut: displayTime(record.clock_out), worked: hours.worked, ordinary: hours.ordinary, overtime: hours.overtime, publicHoliday: holiday ? hours.publicHoliday : 0, lateMinutes, result: record.clock_out ? (lateMinutes ? 'Late' : 'Complete') : 'Missing clock-out' });
+    const morningLeave = leaveFor(record.staff_id, record.work_date, leaves)?.day_part === 'morning';
+    const lateMinutes = !morningLeave && schedule?.opens_at ? Math.max(0, local.hour * 60 + local.minute - (openHour * 60 + openMinute)) : 0;
+    details.push({ storeId: record.store_id, store: store?.name ?? 'Unknown store', employee: employee?.name ?? 'Unknown staff', role: employee?.role ?? '', date: record.work_date, clockIn: displayTime(record.clock_in), clockOut: displayTime(record.clock_out), worked: hours.worked, ordinary: hours.ordinary, overtime: hours.overtime, publicHoliday: holiday ? hours.publicHoliday : 0, lateMinutes, result: record.clock_out ? (record.off_site ? 'Off-site work' : lateMinutes ? 'Late' : 'Complete') : 'Missing clock-out' });
   }
 
   const dates = enumerateDates(weekStart, weekEnd);
@@ -82,9 +83,12 @@ export async function buildWeeklyReport(organizationId: string, weekStart: strin
     const store = stores.find((item) => item.id === employee.store_id);
     for (const date of dates) {
       const schedule = schedules.find((item) => item.day_of_week === isoDay(date));
-      if (!schedule?.opens_at || holidayDates.has(date) || attendance.some((item) => item.staff_id === employee.id && item.work_date === date)) continue;
-      const leaveType = leaveTypeFor(employee.id, date, leaves);
-      details.push({ storeId: employee.store_id, store: store?.name ?? 'Unknown store', employee: employee.name, role: employee.role, date, clockIn: '—', clockOut: '—', worked: 0, ordinary: 0, overtime: 0, publicHoliday: 0, lateMinutes: 0, result: leaveType ? leaveTypeLabel(leaveType) : 'Absent' });
+      if (!schedule?.opens_at || holidayDates.has(date)) continue;
+      const worked = attendance.some((item) => item.staff_id === employee.id && item.work_date === date);
+      const leave = leaveFor(employee.id, date, leaves);
+      const half = leave && leave.day_part !== 'full';
+      if (worked && !half) continue;
+      details.push({ storeId: employee.store_id, store: store?.name ?? 'Unknown store', employee: employee.name, role: employee.role, date, clockIn: '—', clockOut: '—', worked: 0, ordinary: 0, overtime: 0, publicHoliday: 0, lateMinutes: 0, leaveType: leave?.leave_type, leaveUnits: leave ? (half ? 0.5 : 1) : 0, absentUnits: worked ? 0 : half ? 0.5 : leave ? 0 : 1, result: leave ? [leaveTypeLabel(leave.leave_type), half ? durationLabel(leave.day_part) : '', half && !worked ? 'No attendance for remaining half' : ''].filter(Boolean).join(' · ') : 'Absent' });
     }
   }
 
@@ -93,7 +97,8 @@ export async function buildWeeklyReport(organizationId: string, weekStart: strin
     const rows = details.filter((row) => row.storeId === store.id);
     const shiftRows = rows.filter((row) => row.clockIn !== '—');
     const daysClockedIn = new Set(attendance.filter((record) => record.store_id === store.id).map((record) => `${record.staff_id}:${record.work_date}`)).size;
-    return { store, staff: staff.filter((item) => item.store_id === store.id && item.active).length, daysClockedIn, shifts: shiftRows.length, worked: round(shiftRows.reduce((sum, row) => sum + row.worked, 0)), ordinary: round(shiftRows.reduce((sum, row) => sum + row.ordinary, 0)), overtime: round(shiftRows.reduce((sum, row) => sum + row.overtime, 0)), holiday: round(shiftRows.reduce((sum, row) => sum + row.publicHoliday, 0)), late: shiftRows.filter((row) => row.lateMinutes > 0).length, missingClockOut: shiftRows.filter((row) => row.result === 'Missing clock-out').length, absent: rows.filter((row) => row.result === 'Absent').length, annualLeave: rows.filter((row) => row.result === 'Annual leave').length, sickLeave: rows.filter((row) => row.result === 'Sick leave').length, familyResponsibilityLeave: rows.filter((row) => row.result === 'Family responsibility leave').length };
+    const units = (type: LeaveType) => rows.reduce((total, row) => total + (row.leaveType === type ? row.leaveUnits ?? 0 : 0), 0);
+    return { store, staff: staff.filter((item) => item.store_id === store.id && item.active).length, daysClockedIn, shifts: shiftRows.length, worked: round(shiftRows.reduce((sum, row) => sum + row.worked, 0)), ordinary: round(shiftRows.reduce((sum, row) => sum + row.ordinary, 0)), overtime: round(shiftRows.reduce((sum, row) => sum + row.overtime, 0)), holiday: round(shiftRows.reduce((sum, row) => sum + row.publicHoliday, 0)), late: shiftRows.filter((row) => row.lateMinutes > 0).length, missingClockOut: shiftRows.filter((row) => row.result === 'Missing clock-out').length, absent: rows.reduce((total, row) => total + (row.absentUnits ?? 0), 0), annualLeave: units('annual'), sickLeave: units('sick'), familyResponsibilityLeave: units('family_responsibility') };
   });
   const totals = summaries.reduce((total, row) => ({ staff: total.staff + row.staff, daysClockedIn: total.daysClockedIn + row.daysClockedIn, shifts: total.shifts + row.shifts, worked: round(total.worked + row.worked), ordinary: round(total.ordinary + row.ordinary), overtime: round(total.overtime + row.overtime), holiday: round(total.holiday + row.holiday), late: total.late + row.late, missingClockOut: total.missingClockOut + row.missingClockOut, absent: total.absent + row.absent, annualLeave: total.annualLeave + row.annualLeave, sickLeave: total.sickLeave + row.sickLeave, familyResponsibilityLeave: total.familyResponsibilityLeave + row.familyResponsibilityLeave }), { staff: 0, daysClockedIn: 0, shifts: 0, worked: 0, ordinary: 0, overtime: 0, holiday: 0, late: 0, missingClockOut: 0, absent: 0, annualLeave: 0, sickLeave: 0, familyResponsibilityLeave: 0 });
   const header = ['Branch', 'Employee', 'Role', 'Date', 'Clock in', 'Clock out', 'Worked hours', 'Ordinary hours', 'Overtime hours', 'Public holiday hours', 'Late minutes', 'Result'];

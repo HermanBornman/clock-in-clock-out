@@ -4,7 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { buildHrLeaveMessage, buildStaffDecisionMessage } from '@/lib/leave/sms-content';
 import { normalizeSouthAfricanMobile } from '@/lib/notifications/sms-format';
 import { sendSms } from '@/lib/notifications/sms';
-import type { LeaveType } from '@/lib/leave/types';
+import type { DayPart, LeaveType } from '@/lib/leave/types';
 
 export { buildHrLeaveMessage, buildStaffDecisionMessage } from '@/lib/leave/sms-content';
 
@@ -15,6 +15,7 @@ type LeaveRecord = {
   staff_id: string;
   store_id: string;
   leave_type: LeaveType;
+  day_part: DayPart;
   start_date: string;
   end_date: string;
   status: 'pending' | 'approved' | 'rejected';
@@ -22,7 +23,7 @@ type LeaveRecord = {
 
 export async function sendLeaveSmsNotification(admin: SupabaseClient, requestId: string, type: NotificationType) {
   const { data: leave, error: leaveError } = await admin.from('leave_requests')
-    .select('id, organization_id, staff_id, store_id, leave_type, start_date, end_date, status')
+    .select('id, organization_id, staff_id, store_id, leave_type, day_part, start_date, end_date, status')
     .eq('id', requestId).maybeSingle();
   if (leaveError || !leave) throw new Error(leaveError?.message ?? 'Leave request not found.');
   const record = leave as LeaveRecord;
@@ -60,8 +61,8 @@ export async function sendLeaveSmsNotification(admin: SupabaseClient, requestId:
     throw new Error(message);
   }
   const body = type === 'submitted_hr'
-    ? buildHrLeaveMessage(String(staff?.name ?? 'A staff member'), String(store?.name ?? 'Unknown branch'), record.leave_type, record.start_date, record.end_date)
-    : buildStaffDecisionMessage(record.leave_type, record.start_date, record.end_date, type === 'approved_staff' ? 'approved' : 'rejected');
+    ? buildHrLeaveMessage(String(staff?.name ?? 'A staff member'), String(store?.name ?? 'Unknown branch'), record.leave_type, record.start_date, record.end_date, record.day_part)
+    : buildStaffDecisionMessage(record.leave_type, record.start_date, record.end_date, type === 'approved_staff' ? 'approved' : 'rejected', record.day_part);
   try {
     const delivery = await sendSms(recipient, body);
     await admin.from('leave_sms_notifications').update({ status: 'sent', provider_message_id: delivery.messageId, provider_status: delivery.status, error_message: null, completed_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('leave_request_id', requestId).eq('notification_type', type);

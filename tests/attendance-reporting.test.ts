@@ -145,3 +145,22 @@ test('combines branch, overtime and exception filters', () => {
   assert.equal(result.daily.length, 1);
   assert.equal(result.daily[0].lateMinutes, 30);
 });
+
+test('half-day leave, off-site attendance and cancellations flow through daily and absence totals', () => {
+  const dates = ['2026-09-07', '2026-09-08', '2026-09-09'];
+  const leave = dates.map((date, index) => ({
+    id: date, staffId: employee.id, branchId: employee.branchId, branchName: employee.branchName,
+    startDate: date, endDate: date, type: 'annual' as const, dayPart: 'morning' as const,
+    reason: '', status: index === 2 ? 'cancelled' : 'approved',
+  }));
+  const record = { ...shift('offsite', dates[0], 780, 1020, 'administrator_adjustment'), offSite: true };
+  const result = calculateAttendanceReport({ employees: [employee], schedules, publicHolidayDates: [], leave,
+    records: [record], reportStart: dates[0], reportEnd: dates[2], today: '2026-09-10' });
+  result.daily.sort((a, b) => a.date.localeCompare(b.date));
+  assert.deepEqual(result.daily.map((row) => row.status), ['Half-day leave', 'Absent', 'Absent']);
+  assert.equal(result.daily[0].lateMinutes, 0);
+  assert.match(result.daily[0].notes, /Off-site work/);
+  assert.ok(result.daily[0].totalWorkedMinutes > 0);
+  assert.equal(result.summary[0].absenceCount, 1.5);
+  assert.equal(result.summary[0].daysLoggedInCount, 1);
+});

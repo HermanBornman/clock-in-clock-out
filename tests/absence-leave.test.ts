@@ -30,3 +30,12 @@ test('counts weekdays as full leave days, Saturdays as half days, and Sundays as
   const rows = buildAbsenceAndLeaveRows({ dailyRows: [], leave: [weeklyLeave], employees: [employee], reportStart: '2026-10-19', reportEnd: '2026-10-25' });
   assert.equal(rows[0].days, 5.5);
 });
+
+test('counts a half-day booking as 0.5 and excludes a cancelled booking', () => {
+  const booking = { ...leave, dayPart: 'afternoon' as const, startDate: '2026-09-03', endDate: '2026-09-03' };
+  const rows = buildAbsenceAndLeaveRows({ dailyRows: [], leave: [booking, { ...booking, id: 'old', status: 'cancelled' }],
+    employees: [employee], reportStart: booking.startDate, reportEnd: booking.endDate });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].days, 0.5);
+  assert.match(rows[0].notes, /afternoon/);
+});
